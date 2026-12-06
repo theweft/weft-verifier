@@ -474,6 +474,19 @@ Repeated steps must be cheap and side-effect free.
 SATISFIES: SYS-002
 
 [REQUIREMENT]
+UID: VER-029
+STATUS: Active
+VERIFICATION: Test
+TITLE: Activation policy
+STATEMENT: >>>
+A deployment may carry a signed activation policy: a list of 1 to 8 alternatives, each a map naming its gate in at most 64 bytes. The verifier shall reject a deployment whose policy has another shape, pass the policy unchanged with the install instruction (absent: activate immediately), and list the deployment documents the instruction comes from. The same artifact with different policies from different issuers at the top priority shall be a deployment tie.
+<<<
+RATIONALE: >>>
+When an update may take effect is the deployer's signed decision, so it travels through the verifier, which alone checks signatures; evaluating the gates needs live device state, so the executor does it and the verifier stays small (weft-design docs/24 §3.5). The document digests let the shell stop retrying an install that failed until a newer document arrives (docs/24 §3.8).
+<<<
+SATISFIES: SYS-010
+
+[REQUIREMENT]
 UID: VER-028
 STATUS: Active
 VERIFICATION: Inspection

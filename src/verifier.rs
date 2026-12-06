@@ -99,6 +99,12 @@ pub enum Instruction {
         component: String,
         /// SHA-256 of the artifact; the executor re-checks it before use.
         artifact: [u8; 32],
+        /// Digests of the deployment documents that chose it (several issuers may agree),
+        /// sorted. The shell can remember that an install from these failed and not retry it
+        /// until a newer document arrives.
+        deployments: Vec<[u8; 32]>,
+        /// The documents' activation policy (see [`Doc::Deployment`]); `None`: immediately.
+        activation: Option<Vec<u8>>,
     },
     /// Apply this configuration (deterministic CBOR) to the component.
     ApplyConfig {
@@ -549,52 +555,65 @@ fn select_winners<'a>(
     winners
 }
 
-/// 6a. Deployments: the highest priority wins. Different artifacts from different issuers at
-/// that priority are a conflict: nothing is installed and the current version keeps running.
+/// 6a. Deployments: the highest priority wins. Different artifacts, or the same artifact with
+/// different activation policies, from different issuers at that priority are a conflict:
+/// nothing is installed and the current version keeps running.
 ///
-/// @relation(VER-013, VER-016, VER-026, scope=function)
+/// @relation(VER-013, VER-016, VER-026, VER-029, scope=function)
 fn plan_deployments(ctx: &mut Ctx<'_>, winners: &[Candidate<'_>]) {
-    let mut by_component: BTreeMap<&str, Vec<(&Candidate<'_>, [u8; 32])>> = BTreeMap::new();
+    type Chosen<'c, 'a> = (&'c Candidate<'a>, [u8; 32], &'c Option<Vec<u8>>);
+    let mut by_component: BTreeMap<&str, Vec<Chosen<'_, '_>>> = BTreeMap::new();
     for w in winners {
-        if let Doc::Deployment { artifact, .. } = &w.input.doc {
+        if let Doc::Deployment {
+            artifact,
+            activation,
+            ..
+        } = &w.input.doc
+        {
             by_component
                 .entry(w.target.component.as_str())
                 .or_default()
-                .push((w, *artifact));
+                .push((w, *artifact, activation));
         }
     }
     for (component, docs) in by_component {
         if ctx.withheld.contains(component) {
             continue;
         }
-        let Some(top) = docs.iter().map(|(c, _)| c.target.priority).max() else {
+        let Some(top) = docs.iter().map(|(c, _, _)| c.target.priority).max() else {
             continue;
         };
-        let at_top: Vec<&(&Candidate<'_>, [u8; 32])> = docs
+        let at_top: Vec<&Chosen<'_, '_>> = docs
             .iter()
-            .filter(|(c, _)| c.target.priority == top)
+            .filter(|(c, _, _)| c.target.priority == top)
             .collect();
-        let artifacts: BTreeSet<[u8; 32]> = at_top.iter().map(|(_, a)| *a).collect();
+        let artifacts: BTreeSet<[u8; 32]> = at_top.iter().map(|(_, a, _)| *a).collect();
+        let policies: BTreeSet<&Option<Vec<u8>>> = at_top.iter().map(|(_, _, p)| *p).collect();
         let mut chosen = artifacts.iter();
-        match (chosen.next(), chosen.next()) {
-            (Some(artifact), None) => {
+        match (chosen.next(), chosen.next(), policies.len()) {
+            (Some(artifact), None, 1) => {
                 if ctx.facts.installed.get(component) != Some(artifact) {
+                    let mut deployments: Vec<[u8; 32]> =
+                        at_top.iter().map(|(c, _, _)| c.input.digest).collect();
+                    deployments.sort_unstable();
                     ctx.out.actions.push(Instruction::Install {
                         component: String::from(component),
                         artifact: *artifact,
+                        deployments,
+                        activation: at_top.first().and_then(|(_, _, p)| (*p).clone()),
                     });
                 }
             }
-            (Some(_), Some(_)) => ctx.out.conflicts.push(Conflict::new(
+            (Some(_), _, _) => ctx.out.conflicts.push(Conflict::new(
                 ConflictKind::DeploymentTie,
                 component,
                 Vec::new(),
                 top,
-                at_top.iter().map(|(c, _)| c.issuer),
-                at_top.iter().map(|(c, _)| c.input.digest),
+                at_top.iter().map(|(c, _, _)| c.issuer),
+                at_top.iter().map(|(c, _, _)| c.input.digest),
                 artifacts.iter().copied(),
             )),
-            (None, _) => {}
+            (None, _, _) => {}
         }
     }
 }

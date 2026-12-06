@@ -36,7 +36,8 @@ pub enum ConflictKind {
     Tie,
     /// A change to a locked path by an issuer that may not change it.
     Locked,
-    /// Different issuers at the same (highest) priority deploy different artifacts.
+    /// Different issuers at the same (highest) priority deploy different artifacts, or the same
+    /// artifact with different activation policies.
     DeploymentTie,
     /// One issuer signed two different documents with the same version.
     Equivocation,

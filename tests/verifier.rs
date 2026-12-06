@@ -16,11 +16,11 @@
 mod common;
 
 use common::{
-    Frag, Grant, NOW, TENANT, anchor, config, delegation, deployment, digest, facts, key,
-    revocation, sign,
+    Frag, Grant, NOW, TENANT, anchor, config, delegation, deployment, digest, facts,
+    gated_deployment, key, revocation, sign, window,
 };
 use weft_verifier::{
-    Decisions, DeviceFacts, Instruction, Reason, TrustAnchor, VerifierState,
+    Decisions, DeviceFacts, Instruction, Reason, Rejection, TrustAnchor, VerifierState,
     cbor::{self, Limits, Value},
     resolve::ConflictKind,
     rights::default_profile,
@@ -592,7 +592,7 @@ fn deployment_tie_installs_nothing_and_same_artifact_is_fine() {
 
     let from_b_same = sign(&b, &deployment("site", "os", 2, [2; 32]));
     let mut inputs = delegs;
-    inputs.extend([lower, from_a, from_b_same]);
+    inputs.extend([lower, from_a.clone(), from_b_same.clone()]);
     let (_, d) = run(
         &VerifierState::default(),
         &[anchor(&root)],
@@ -603,7 +603,9 @@ fn deployment_tie_installs_nothing_and_same_artifact_is_fine() {
         d.actions,
         vec![Instruction::Install {
             component: "os".into(),
-            artifact: [2; 32]
+            artifact: [2; 32],
+            deployments: sorted(&[digest(&from_a), digest(&from_b_same)]),
+            activation: None,
         }]
     );
     assert!(d.conflicts.is_empty());
@@ -773,7 +775,9 @@ fn deployment_highest_scope_wins_and_installed_is_skipped() {
         d.actions,
         vec![Instruction::Install {
             component: "os".into(),
-            artifact: [2; 32]
+            artifact: [2; 32],
+            deployments: vec![digest(&site)],
+            activation: None,
         }]
     );
     let mut f = facts(&[]);
@@ -1061,4 +1065,114 @@ fn arbitrary_bytes_never_panic() {
             &[doc],
         );
     }
+}
+
+/// @relation(VER-029, scope=function)
+#[test]
+fn activation_policy_passes_through_as_signed() {
+    let root = key(1);
+    let policy = Value::Array(vec![
+        window(120, 240),
+        Value::map([("gate", Value::text("no_inhibitors"))]),
+    ]);
+    let doc = sign(
+        &root,
+        &gated_deployment("site", "os", 1, [2; 32], policy.clone()),
+    );
+    let (_, d) = run(
+        &VerifierState::default(),
+        &[anchor(&root)],
+        &facts(&[]),
+        &[doc.clone()],
+    );
+    assert_eq!(
+        d.actions,
+        vec![Instruction::Install {
+            component: "os".into(),
+            artifact: [2; 32],
+            deployments: vec![digest(&doc)],
+            activation: Some(cbor::encode(&policy).unwrap()),
+        }]
+    );
+}
+
+/// Same artifact, different activation policies at the top priority: a tie, nothing installed.
+/// @relation(VER-016, VER-029, scope=function)
+#[test]
+fn different_activation_policies_are_a_deployment_tie() {
+    let root = key(1);
+    let a = key(2);
+    let b = key(3);
+    let inputs = vec![
+        sign(&root, &delegation(&a, &Grant::default())),
+        sign(&root, &delegation(&b, &Grant::default())),
+        sign(
+            &a,
+            &gated_deployment("site", "os", 1, [2; 32], Value::Array(vec![window(0, 60)])),
+        ),
+        sign(&b, &deployment("site", "os", 1, [2; 32])),
+    ];
+    let (_, d) = run(
+        &VerifierState::default(),
+        &[anchor(&root)],
+        &facts(&[]),
+        &inputs,
+    );
+    assert!(d.actions.is_empty());
+    assert_eq!(d.conflicts.len(), 1);
+    assert_eq!(d.conflicts[0].kind, ConflictKind::DeploymentTie);
+}
+
+/// A policy that is not a list of 1 to 8 maps, each naming its gate, makes the document invalid.
+/// @relation(VER-029, scope=function)
+#[test]
+fn malformed_activation_policies_are_rejected() {
+    let root = key(1);
+    let gate = |name: &str| Value::map([("gate", Value::text(name))]);
+    let bad = [
+        Value::Array(vec![]),
+        Value::Array((0..9).map(|_| gate("immediately")).collect()),
+        gate("window"),
+        Value::Array(vec![Value::text("window")]),
+        Value::Array(vec![Value::map([("from", Value::Int(1))])]),
+        Value::Array(vec![gate("")]),
+        Value::Array(vec![gate(&"x".repeat(65))]),
+        Value::Array(vec![Value::map([("gate", Value::Int(1))])]),
+    ];
+    for (i, policy) in bad.into_iter().enumerate() {
+        let doc = sign(&root, &gated_deployment("site", "os", 1, [2; 32], policy));
+        let (_, d) = run(
+            &VerifierState::default(),
+            &[anchor(&root)],
+            &facts(&[]),
+            &[doc.clone()],
+        );
+        assert!(d.actions.is_empty(), "case {i}");
+        assert_eq!(
+            d.rejected,
+            vec![Rejection {
+                digest: digest(&doc),
+                reason: Reason::Malformed
+            }],
+            "case {i}"
+        );
+    }
+    // The longest name and the most alternatives are fine.
+    let doc = sign(
+        &root,
+        &gated_deployment(
+            "site",
+            "os",
+            1,
+            [2; 32],
+            Value::Array((0..8).map(|_| gate(&"x".repeat(64))).collect()),
+        ),
+    );
+    let (_, d) = run(
+        &VerifierState::default(),
+        &[anchor(&root)],
+        &facts(&[]),
+        &[doc],
+    );
+    assert_eq!(d.actions.len(), 1);
 }

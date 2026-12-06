@@ -12,6 +12,7 @@
 )]
 
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+use sha2::{Digest as _, Sha256};
 use weft_verifier::{
     DeviceFacts, Instruction, TrustAnchor, VerifierState,
     cbor::{self, Limits, Value},
@@ -67,7 +68,9 @@ fn p256_signed_deployment_is_accepted_and_tampering_detected() {
         d.actions,
         vec![Instruction::Install {
             component: "os".into(),
-            artifact: [3; 32]
+            artifact: [3; 32],
+            deployments: vec![Sha256::digest(&doc).into()],
+            activation: None,
         }]
     );
 

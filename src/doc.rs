@@ -21,6 +21,12 @@ use crate::{
 /// Document format version understood by this verifier.
 pub const FORMAT_VERSION: i64 = 1;
 
+/// Most alternatives an activation policy may list.
+pub const MAX_GATES: usize = 8;
+
+/// Longest gate name, in bytes.
+pub const MAX_GATE_NAME: usize = 64;
+
 /// Fields common to all documents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
@@ -61,6 +67,11 @@ pub enum Doc {
         target: Target,
         /// SHA-256 of the artifact.
         artifact: [u8; 32],
+        /// When the installed artifact may take effect (reboot, restart): deterministic CBOR of a
+        /// list of alternatives, any one of which opens the gate, each a map naming its `gate`.
+        /// `None`: as soon as it is installed. The verifier checks only this shape; the executor
+        /// evaluates the gates, which need live device state.
+        activation: Option<Vec<u8>>,
     },
     /// Revokes a key. Only trust anchors may revoke (format version 1).
     Revocation {
@@ -172,10 +183,12 @@ pub fn parse(value: &Value) -> Result<Doc, DocError> {
         "deployment" => {
             let target = target(&mut obj)?;
             let artifact = fixed::<32>(obj.req("artifact")?)?;
+            let activation = obj.opt("activation").map(activation).transpose()?;
             Doc::Deployment {
                 header,
                 target,
                 artifact,
+                activation,
             }
         }
         "revocation" => Doc::Revocation {
@@ -205,6 +218,29 @@ fn target(obj: &mut Obj<'_>) -> Result<Target, DocError> {
         selector,
         version,
     })
+}
+
+/// An activation policy: 1 to [`MAX_GATES`] alternatives, each a map with a non-empty text
+/// `gate` of at most [`MAX_GATE_NAME`] bytes; other fields belong to the gate. Returned as
+/// deterministic CBOR, so equal policies are equal bytes.
+///
+/// @relation(VER-029, scope=function)
+fn activation(value: &Value) -> Result<Vec<u8>, DocError> {
+    let gates = array(value)?;
+    if gates.is_empty() || gates.len() > MAX_GATES {
+        return Err(DocError::Invalid);
+    }
+    for gate in gates {
+        let Value::Map(_) = gate else {
+            return Err(DocError::Type);
+        };
+        let name = gate.get("gate").ok_or(DocError::Missing)?;
+        let name = name.as_text().ok_or(DocError::Type)?;
+        if name.is_empty() || name.len() > MAX_GATE_NAME {
+            return Err(DocError::Invalid);
+        }
+    }
+    crate::cbor::encode(value).map_err(|_| DocError::Invalid)
 }
 
 fn public_key(value: &Value) -> Result<PublicKey, DocError> {

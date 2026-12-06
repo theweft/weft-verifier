@@ -180,6 +180,30 @@ pub fn deployment(scope: &str, component: &str, version: i64, artifact: [u8; 32]
     ])
 }
 
+/// A deployment with an activation policy.
+pub fn gated_deployment(
+    scope: &str,
+    component: &str,
+    version: i64,
+    artifact: [u8; 32],
+    activation: Value,
+) -> Value {
+    let mut doc = deployment(scope, component, version, artifact);
+    if let Value::Map(entries) = &mut doc {
+        entries.push((Value::text("activation"), activation));
+    }
+    doc
+}
+
+/// A UTC time window gate (minutes after midnight).
+pub fn window(from: i64, to: i64) -> Value {
+    Value::map([
+        ("gate", Value::text("window")),
+        ("from", Value::Int(from)),
+        ("to", Value::Int(to)),
+    ])
+}
+
 pub fn revocation(target: &Key) -> Value {
     Value::map([
         ("v", Value::Int(1)),
