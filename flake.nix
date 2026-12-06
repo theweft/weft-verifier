@@ -44,6 +44,14 @@
             pkgs.strictdoc
           ];
         };
+        # Fuzzing needs a nightly compiler (sanitizers); `nix develop .#fuzz`, or `just fuzz`.
+        fuzz = pkgs.mkShell {
+          packages = [
+            (pkgs.rust-bin.selectLatestNightlyWith (t: t.minimal))
+            pkgs.cargo-fuzz
+            pkgs.just
+          ];
+        };
       });
     };
 }

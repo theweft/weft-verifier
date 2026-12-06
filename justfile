@@ -63,3 +63,11 @@ requirements:
 
 # Everything CI checks.
 ci: fmt-check clippy test nostd targets deny licenses typos doc requirements
+
+# Writes the seed corpus for the fuzz targets (fuzz/corpus, not in git).
+fuzz-seeds:
+    nix develop .#fuzz -c cargo run --manifest-path fuzz/Cargo.toml --release --bin seeds
+
+# Fuzzes one target (cbor, doc, step) for the given seconds; crashes land in fuzz/artifacts.
+fuzz target="step" seconds="300": fuzz-seeds
+    cd fuzz && nix develop ..#fuzz -c cargo fuzz run {{target}} corpus/{{target}} -- -max_total_time={{seconds}} -max_len=16384

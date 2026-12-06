@@ -1,0 +1,47 @@
+# Fuzz targets (cargo-fuzz, nightly): `just fuzz <target> [seconds]` from the repository root.
+# Not part of the published crate and not part of the trusted computing base.
+[package]
+name = "weft-verifier-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ed25519-dalek = { version = "=3.0.0", default-features = false }
+weft-verifier = { path = ".." }
+
+# A workspace of its own: the verifier's builds and lockfile stay untouched.
+[workspace]
+
+[[bin]]
+name = "cbor"
+path = "fuzz_targets/cbor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "doc"
+path = "fuzz_targets/doc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "step"
+path = "fuzz_targets/step.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seeds"
+path = "src/bin/seeds.rs"
+test = false
+doc = false
+bench = false
