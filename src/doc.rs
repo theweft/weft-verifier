@@ -27,6 +27,12 @@ pub const MAX_GATES: usize = 8;
 /// Longest gate name, in bytes.
 pub const MAX_GATE_NAME: usize = 64;
 
+/// Most permission grants one deployment may carry.
+pub const MAX_GRANTS: usize = 64;
+
+/// Longest grant, in bytes.
+pub const MAX_GRANT: usize = 256;
+
 /// Fields common to all documents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
@@ -65,8 +71,13 @@ pub enum Doc {
         header: Header,
         /// Targeting and versioning.
         target: Target,
-        /// SHA-256 of the artifact.
-        artifact: [u8; 32],
+        /// SHA-256 of the artifact; `None` for an absent deployment, which removes the
+        /// component (CBOR: `absent: true` instead of `artifact`).
+        artifact: Option<[u8; 32]>,
+        /// Permission grants for the component (weft-design docs/08): opaque to the verifier,
+        /// which only checks that the signer may grant them; each in the component pattern
+        /// syntax. Empty for an absent deployment.
+        grants: BTreeSet<String>,
         /// When the installed artifact may take effect (reboot, restart): deterministic CBOR of a
         /// list of alternatives, any one of which opens the gate, each a map naming its `gate`.
         /// `None`: as soon as it is installed. The verifier checks only this shape; the executor
@@ -182,12 +193,25 @@ pub fn parse(value: &Value) -> Result<Doc, DocError> {
         }
         "deployment" => {
             let target = target(&mut obj)?;
-            let artifact = fixed::<32>(obj.req("artifact")?)?;
+            let artifact = match (obj.opt("artifact"), obj.opt("absent")) {
+                (Some(a), None) => Some(fixed::<32>(a)?),
+                (None, Some(Value::Bool(true))) => None,
+                (None, None) => return Err(DocError::Missing),
+                _ => return Err(DocError::Invalid),
+            };
+            let grants = match obj.opt("grants") {
+                None => BTreeSet::new(),
+                Some(v) => grants(v)?,
+            };
+            if artifact.is_none() && !grants.is_empty() {
+                return Err(DocError::Invalid);
+            }
             let activation = obj.opt("activation").map(activation).transpose()?;
             Doc::Deployment {
                 header,
                 target,
                 artifact,
+                grants,
                 activation,
             }
         }
@@ -243,6 +267,25 @@ fn activation(value: &Value) -> Result<Vec<u8>, DocError> {
     crate::cbor::encode(value).map_err(|_| DocError::Invalid)
 }
 
+/// Permission grants: 1 to [`MAX_GRANTS`] distinct strings of at most [`MAX_GRANT`] bytes, each a
+/// valid pattern.
+///
+/// @relation(VER-030, scope=function)
+fn grants(value: &Value) -> Result<BTreeSet<String>, DocError> {
+    let items = array(value)?;
+    if items.is_empty() || items.len() > MAX_GRANTS {
+        return Err(DocError::Invalid);
+    }
+    let mut out = BTreeSet::new();
+    for item in items {
+        let g = text(item)?;
+        if g.len() > MAX_GRANT || !pattern_is_valid(&g) || !out.insert(g) {
+            return Err(DocError::Invalid);
+        }
+    }
+    Ok(out)
+}
+
 fn public_key(value: &Value) -> Result<PublicKey, DocError> {
     let mut obj = Obj::new(value)?;
     let alg = obj.req("alg")?.as_int().ok_or(DocError::Type)?;
@@ -276,6 +319,20 @@ fn rights(value: &Value, tenant: &str) -> Result<Rights, DocError> {
             }
         })
         .collect::<Result<BTreeSet<_>, _>>()?;
+    let grantable = match obj.opt("grantable") {
+        None => BTreeSet::new(),
+        Some(v) => array(v)?
+            .iter()
+            .map(|v| {
+                let p = text(v)?;
+                if pattern_is_valid(&p) && p.len() <= MAX_GRANT {
+                    Ok(p)
+                } else {
+                    Err(DocError::Invalid)
+                }
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?,
+    };
     let labels = match obj.opt("labels") {
         None => BTreeMap::new(),
         Some(v) => string_map(v)?,
@@ -289,6 +346,7 @@ fn rights(value: &Value, tenant: &str) -> Result<Rights, DocError> {
         min_priority,
         max_priority,
         components,
+        grantable,
         labels,
         not_before,
         not_after,

@@ -71,6 +71,7 @@ fn p256_signed_deployment_is_accepted_and_tampering_detected() {
             artifact: [3; 32],
             deployments: vec![Sha256::digest(&doc).into()],
             activation: None,
+            grants: Vec::new(),
         }]
     );
 

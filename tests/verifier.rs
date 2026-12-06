@@ -16,8 +16,8 @@
 mod common;
 
 use common::{
-    Frag, Grant, NOW, TENANT, anchor, config, delegation, deployment, digest, facts,
-    gated_deployment, key, revocation, sign, window,
+    Frag, Grant, NOW, TENANT, absent_deployment, anchor, config, delegation, deployment, digest,
+    facts, gated_deployment, granted_deployment, key, revocation, sign, window,
 };
 use weft_verifier::{
     Decisions, DeviceFacts, Instruction, Reason, Rejection, TrustAnchor, VerifierState,
@@ -606,6 +606,7 @@ fn deployment_tie_installs_nothing_and_same_artifact_is_fine() {
             artifact: [2; 32],
             deployments: sorted(&[digest(&from_a), digest(&from_b_same)]),
             activation: None,
+            grants: Vec::new(),
         }]
     );
     assert!(d.conflicts.is_empty());
@@ -778,6 +779,7 @@ fn deployment_highest_scope_wins_and_installed_is_skipped() {
             artifact: [2; 32],
             deployments: vec![digest(&site)],
             activation: None,
+            grants: Vec::new(),
         }]
     );
     let mut f = facts(&[]);
@@ -1092,6 +1094,7 @@ fn activation_policy_passes_through_as_signed() {
             artifact: [2; 32],
             deployments: vec![digest(&doc)],
             activation: Some(cbor::encode(&policy).unwrap()),
+            grants: Vec::new(),
         }]
     );
 }
@@ -1175,4 +1178,279 @@ fn malformed_activation_policies_are_rejected() {
         &[doc],
     );
     assert_eq!(d.actions.len(), 1);
+}
+
+/// Grants travel into Install when the signer may grant them: trust anchors may grant anything,
+/// a delegated key only what its grantable patterns cover, narrowed along the chain.
+/// @relation(VER-030, scope=function)
+#[test]
+fn grants_need_grantable_patterns_narrowed_along_delegations() {
+    let root = key(1);
+    let site = key(2);
+    let tech = key(3);
+    let to_site = sign(
+        &root,
+        &delegation(
+            &site,
+            &Grant {
+                grantable: &["hw:*", "pub:tel/*"],
+                ..Grant::default()
+            },
+        ),
+    );
+    // Claims more than its issuer has: narrowed to hw:led.* .
+    let to_tech = sign(
+        &site,
+        &delegation(
+            &tech,
+            &Grant {
+                grantable: &["hw:led.*", "raw:*"],
+                ..Grant::default()
+            },
+        ),
+    );
+    let run1 = |doc: &[u8]| {
+        run(
+            &VerifierState::default(),
+            &[anchor(&root)],
+            &facts(&[]),
+            &[to_site.clone(), to_tech.clone(), doc.to_vec()],
+        )
+        .1
+    };
+
+    let by_root = sign(
+        &root,
+        &granted_deployment("fleet", "app/pump", 1, [2; 32], &["raw:cap=NET_ADMIN"]),
+    );
+    let d = run1(&by_root);
+    assert_eq!(
+        d.actions,
+        vec![Instruction::Install {
+            component: "app/pump".into(),
+            artifact: [2; 32],
+            deployments: vec![digest(&by_root)],
+            activation: None,
+            grants: vec!["raw:cap=NET_ADMIN".into()],
+        }]
+    );
+
+    let ok = sign(
+        &site,
+        &granted_deployment(
+            "site",
+            "app/pump",
+            1,
+            [2; 32],
+            &["hw:adc.0", "pub:tel/pump/*"],
+        ),
+    );
+    let d = run1(&ok);
+    assert_eq!(d.actions.len(), 1, "{d:?}");
+    let Instruction::Install { grants, .. } = &d.actions[0] else {
+        panic!("{d:?}")
+    };
+    assert_eq!(
+        grants,
+        &vec!["hw:adc.0".to_owned(), "pub:tel/pump/*".to_owned()]
+    );
+
+    for (signer, grants) in [
+        (&site, &["raw:device=/dev/mem"][..]),
+        (&site, &["pub:*"][..]),
+        (&tech, &["hw:adc.0"][..]),
+        (&tech, &["raw:cap=NET_ADMIN"][..]),
+    ] {
+        let doc = sign(
+            signer,
+            &granted_deployment("site", "app/pump", 1, [2; 32], grants),
+        );
+        assert_eq!(
+            reason_of(&run1(&doc), &doc),
+            Some(Reason::Unauthorized),
+            "{grants:?}"
+        );
+    }
+    let by_tech = sign(
+        &tech,
+        &granted_deployment("site", "app/pump", 1, [2; 32], &["hw:led.status"]),
+    );
+    assert_eq!(run1(&by_tech).actions.len(), 1);
+
+    // A key without grantable patterns deploys, but grants nothing.
+    let plain = key(4);
+    let to_plain = sign(&root, &delegation(&plain, &Grant::default()));
+    let doc = sign(
+        &plain,
+        &granted_deployment("site", "app/pump", 1, [2; 32], &["hw:adc.0"]),
+    );
+    let (_, d) = run(
+        &VerifierState::default(),
+        &[anchor(&root)],
+        &facts(&[]),
+        &[to_plain.clone(), doc.clone()],
+    );
+    assert_eq!(reason_of(&d, &doc), Some(Reason::Unauthorized));
+    let doc = sign(&plain, &deployment("site", "app/pump", 1, [2; 32]));
+    let (_, d) = run(
+        &VerifierState::default(),
+        &[anchor(&root)],
+        &facts(&[]),
+        &[to_plain, doc],
+    );
+    assert_eq!(d.actions.len(), 1);
+}
+
+/// Grants must be 1 to 64 distinct valid patterns; the same artifact with different grants from
+/// two issuers at the top priority is a tie.
+/// @relation(VER-030, scope=function)
+#[test]
+fn malformed_or_conflicting_grants() {
+    let root = key(1);
+    let many: Vec<String> = (0..65).map(|i| format!("hw:x{i}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let long = "x".repeat(257);
+    for grants in [
+        &[][..],
+        &["a", "a"][..],
+        &["hw:*x"][..],
+        &[long.as_str()][..],
+        &many[..],
+    ] {
+        let doc = sign(
+            &root,
+            &granted_deployment("site", "app", 1, [2; 32], grants),
+        );
+        let (_, d) = run(
+            &VerifierState::default(),
+            &[anchor(&root)],
+            &facts(&[]),
+            &[doc.clone()],
+        );
+        assert_eq!(
+            reason_of(&d, &doc),
+            Some(Reason::Malformed),
+            "{}",
+            grants.len()
+        );
+    }
+    let a = key(2);
+    let b = key(3);
+    let full = Grant {
+        grantable: &["*"],
+        ..Grant::default()
+    };
+    let inputs = vec![
+        sign(&root, &delegation(&a, &full)),
+        sign(&root, &delegation(&b, &full)),
+        sign(
+            &a,
+            &granted_deployment("site", "app", 1, [2; 32], &["hw:adc.0"]),
+        ),
+        sign(&b, &deployment("site", "app", 1, [2; 32])),
+    ];
+    let (_, d) = run(
+        &VerifierState::default(),
+        &[anchor(&root)],
+        &facts(&[]),
+        &inputs,
+    );
+    assert!(d.actions.is_empty());
+    assert_eq!(d.conflicts[0].kind, ConflictKind::DeploymentTie);
+}
+
+/// An absent deployment removes an installed component, and is a no-op otherwise; a newer
+/// deployment with an artifact installs it again. Absent against an artifact at the top
+/// priority is a tie; absent with an artifact or with grants is malformed.
+/// @relation(VER-031, scope=function)
+#[test]
+fn absent_deployments_remove_installed_components() {
+    let root = key(1);
+    let absent = sign(&root, &absent_deployment("site", "app/pump", 2));
+    let mut installed = facts(&[]);
+    installed.installed.insert("app/pump".into(), [2; 32]);
+    let (_, d) = run(
+        &VerifierState::default(),
+        &[anchor(&root)],
+        &installed,
+        &[absent.clone()],
+    );
+    assert_eq!(
+        d.actions,
+        vec![Instruction::Remove {
+            component: "app/pump".into(),
+            deployments: vec![digest(&absent)],
+            activation: None,
+        }]
+    );
+    let (_, d) = run(
+        &VerifierState::default(),
+        &[anchor(&root)],
+        &facts(&[]),
+        &[absent.clone()],
+    );
+    assert!(d.actions.is_empty());
+    assert!(d.rejected.is_empty());
+
+    // Version 3 brings it back; the absent version 2 is superseded.
+    let back = sign(&root, &deployment("site", "app/pump", 3, [4; 32]));
+    let (_, d) = run(
+        &VerifierState::default(),
+        &[anchor(&root)],
+        &facts(&[]),
+        &[absent.clone(), back],
+    );
+    assert_eq!(d.actions.len(), 1);
+    assert!(matches!(d.actions[0], Instruction::Install { artifact, .. } if artifact == [4; 32]));
+    assert_eq!(d.superseded, vec![digest(&absent)]);
+
+    // A tie between absent and an artifact at the top priority.
+    let a = key(2);
+    let inputs = vec![
+        sign(&root, &delegation(&a, &Grant::default())),
+        sign(&a, &deployment("site", "app/pump", 1, [5; 32])),
+        absent.clone(),
+    ];
+    let (_, d) = run(
+        &VerifierState::default(),
+        &[anchor(&root)],
+        &installed,
+        &inputs,
+    );
+    assert!(d.actions.is_empty());
+    assert_eq!(d.conflicts[0].kind, ConflictKind::DeploymentTie);
+
+    // Both or neither, or absent with grants: malformed.
+    let mut both = deployment("site", "app/pump", 1, [5; 32]);
+    let mut neither = deployment("site", "app/pump", 1, [5; 32]);
+    let mut absent_false = absent_deployment("site", "app/pump", 1);
+    let mut absent_granted = absent_deployment("site", "app/pump", 1);
+    if let (Value::Map(b), Value::Map(n), Value::Map(f), Value::Map(g)) = (
+        &mut both,
+        &mut neither,
+        &mut absent_false,
+        &mut absent_granted,
+    ) {
+        b.push((Value::text("absent"), Value::Bool(true)));
+        n.retain(|(k, _)| k.as_text() != Some("artifact"));
+        for (k, v) in f.iter_mut() {
+            if k.as_text() == Some("absent") {
+                *v = Value::Bool(false);
+            }
+        }
+        g.push((
+            Value::text("grants"),
+            Value::Array(vec![Value::text("hw:adc.0")]),
+        ));
+    }
+    for doc in [both, neither, absent_false, absent_granted] {
+        let doc = sign(&root, &doc);
+        let (_, d) = run(
+            &VerifierState::default(),
+            &[anchor(&root)],
+            &facts(&[]),
+            &[doc.clone()],
+        );
+        assert_eq!(reason_of(&d, &doc), Some(Reason::Malformed));
+    }
 }

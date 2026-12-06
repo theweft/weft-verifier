@@ -85,6 +85,7 @@ pub struct Grant<'a> {
     pub actions: &'a [&'a str],
     pub scopes: &'a [&'a str],
     pub components: &'a [&'a str],
+    pub grantable: &'a [&'a str],
     pub labels: &'a [(&'a str, &'a str)],
     pub not_before: u64,
     pub not_after: u64,
@@ -96,6 +97,7 @@ impl Default for Grant<'_> {
             actions: &["config.write", "deploy", "delegate"],
             scopes: &["0", "65535"],
             components: &["*"],
+            grantable: &[],
             labels: &[],
             not_before: 0,
             not_after: u64::MAX >> 1,
@@ -104,6 +106,19 @@ impl Default for Grant<'_> {
 }
 
 pub fn delegation(subject: &Key, grant: &Grant<'_>) -> Value {
+    let mut doc = delegation_without_grantable(subject, grant);
+    if !grant.grantable.is_empty()
+        && let Value::Map(entries) = &mut doc
+        && let Some((_, Value::Map(rights))) = entries
+            .iter_mut()
+            .find(|(k, _)| k.as_text() == Some("rights"))
+    {
+        rights.push((Value::text("grantable"), texts(grant.grantable)));
+    }
+    doc
+}
+
+fn delegation_without_grantable(subject: &Key, grant: &Grant<'_>) -> Value {
     Value::map([
         ("v", Value::Int(1)),
         ("type", Value::text("delegation")),
@@ -191,6 +206,31 @@ pub fn gated_deployment(
     let mut doc = deployment(scope, component, version, artifact);
     if let Value::Map(entries) = &mut doc {
         entries.push((Value::text("activation"), activation));
+    }
+    doc
+}
+
+/// A deployment giving its component permission grants.
+pub fn granted_deployment(
+    scope: &str,
+    component: &str,
+    version: i64,
+    artifact: [u8; 32],
+    grants: &[&str],
+) -> Value {
+    let mut doc = deployment(scope, component, version, artifact);
+    if let Value::Map(entries) = &mut doc {
+        entries.push((Value::text("grants"), texts(grants)));
+    }
+    doc
+}
+
+/// A deployment saying the component should not be installed.
+pub fn absent_deployment(scope: &str, component: &str, version: i64) -> Value {
+    let mut doc = deployment(scope, component, version, [0; 32]);
+    if let Value::Map(entries) = &mut doc {
+        entries.retain(|(k, _)| k.as_text() != Some("artifact"));
+        entries.push((Value::text("absent"), Value::Bool(true)));
     }
     doc
 }

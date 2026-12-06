@@ -487,6 +487,32 @@ When an update may take effect is the deployer's signed decision, so it travels 
 SATISFIES: SYS-010
 
 [REQUIREMENT]
+UID: VER-030
+STATUS: Active
+VERIFICATION: Test
+TITLE: Permission grants
+STATEMENT: >>>
+A deployment may grant its component permissions: 1 to 64 distinct strings of at most 256 bytes in the pattern syntax, opaque to the verifier. A deployment shall be authorized only if one of the signer's rights also covers every grant with its grantable patterns, which delegations narrow like component patterns (no grantable patterns: no grants). The verifier shall copy the grants into the install instruction; different grants for the same artifact from different issuers at the top priority shall be a deployment tie.
+<<<
+RATIONALE: >>>
+Secure by default, unrestricted by explicit grant (weft-design docs/08): what an app may do beyond its sandbox is the deployer's signed, delegated decision; what a grant means is the workload plugin's business, so new grant types need no verifier change.
+<<<
+SATISFIES: SYS-010
+
+[REQUIREMENT]
+UID: VER-031
+STATUS: Active
+VERIFICATION: Test
+TITLE: Absent deployments remove components
+STATEMENT: >>>
+A deployment may say that its component is absent instead of naming an artifact (exactly one of the two; no grants with absent). When an absent deployment wins at the top priority and the component is installed, the verifier shall instruct its removal, with the documents' digests and activation policy; absent against an artifact at the top priority shall be a deployment tie.
+<<<
+RATIONALE: >>>
+Removing an app is a desired state like installing one, with the same precedence, anti-rollback and conflict rules (weft-design docs/08, gap 1).
+<<<
+SATISFIES: SYS-010
+
+[REQUIREMENT]
 UID: VER-028
 STATUS: Active
 VERIFICATION: Inspection

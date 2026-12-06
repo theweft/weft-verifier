@@ -105,6 +105,18 @@ pub enum Instruction {
         deployments: Vec<[u8; 32]>,
         /// The documents' activation policy (see [`Doc::Deployment`]); `None`: immediately.
         activation: Option<Vec<u8>>,
+        /// The permission grants the documents give the component, sorted; opaque here, the
+        /// workload plugin enforces them (weft-design docs/08).
+        grants: Vec<String>,
+    },
+    /// Remove the component: an absent deployment chose it and it is installed.
+    Remove {
+        /// Component.
+        component: String,
+        /// Digests of the absent deployment documents, sorted.
+        deployments: Vec<[u8; 32]>,
+        /// When the removal may take effect; `None`: immediately.
+        activation: Option<Vec<u8>>,
     },
     /// Apply this configuration (deterministic CBOR) to the component.
     ApplyConfig {
@@ -418,9 +430,10 @@ fn build_key_graph(ctx: &mut Ctx<'_>, roots: &[&TrustAnchor], parsed: &[Input]) 
     keys
 }
 
-/// 4. Config fragments and deployments: check signer, signature, rights and targeting.
+/// 4. Config fragments and deployments: check signer, signature, rights and targeting; for
+///    deployments, the rights must also cover the grants they give.
 ///
-/// @relation(VER-010, VER-025, scope=function)
+/// @relation(VER-010, VER-025, VER-030, scope=function)
 fn authorize_documents<'a>(
     ctx: &mut Ctx<'_>,
     keys: &Keys,
@@ -448,10 +461,16 @@ fn authorize_documents<'a>(
             continue;
         }
         let (priority, component) = (target.priority, target.component.as_str());
+        let no_grants = BTreeSet::new();
+        let grants = match &input.doc {
+            Doc::Deployment { grants, .. } => grants,
+            _ => &no_grants,
+        };
         let allowed_at = |t: &dyn Fn(&Rights) -> u64| {
-            rights
-                .iter()
-                .any(|r| r.allows(action, priority, component, &target.selector, t(r)))
+            rights.iter().any(|r| {
+                r.allows(action, priority, component, &target.selector, t(r))
+                    && r.may_grant(grants.iter())
+            })
         };
         if !allowed_at(&|_| ctx.now) {
             let reason = if allowed_at(&|r| r.not_before) {
@@ -555,17 +574,26 @@ fn select_winners<'a>(
     winners
 }
 
-/// 6a. Deployments: the highest priority wins. Different artifacts, or the same artifact with
-/// different activation policies, from different issuers at that priority are a conflict:
-/// nothing is installed and the current version keeps running.
+/// What a deployment asks for, as far as deciding ties goes: the artifact (`None`: absent), its
+/// grants and its activation policy.
+type Wanted<'d> = (
+    &'d Option<[u8; 32]>,
+    &'d BTreeSet<String>,
+    &'d Option<Vec<u8>>,
+);
+
+/// 6a. Deployments: the highest priority wins. Different issuers at that priority asking for
+/// different things (artifacts, absence, grants or activation policies) are a conflict: nothing
+/// is installed or removed and the current state stays. An absent deployment removes an
+/// installed component.
 ///
-/// @relation(VER-013, VER-016, VER-026, VER-029, scope=function)
+/// @relation(VER-013, VER-016, VER-026, VER-029, VER-030, VER-031, scope=function)
 fn plan_deployments(ctx: &mut Ctx<'_>, winners: &[Candidate<'_>]) {
-    type Chosen<'c, 'a> = (&'c Candidate<'a>, [u8; 32], &'c Option<Vec<u8>>);
-    let mut by_component: BTreeMap<&str, Vec<Chosen<'_, '_>>> = BTreeMap::new();
+    let mut by_component: BTreeMap<&str, Vec<(&Candidate<'_>, Wanted<'_>)>> = BTreeMap::new();
     for w in winners {
         if let Doc::Deployment {
             artifact,
+            grants,
             activation,
             ..
         } = &w.input.doc
@@ -573,47 +601,56 @@ fn plan_deployments(ctx: &mut Ctx<'_>, winners: &[Candidate<'_>]) {
             by_component
                 .entry(w.target.component.as_str())
                 .or_default()
-                .push((w, *artifact, activation));
+                .push((w, (artifact, grants, activation)));
         }
     }
     for (component, docs) in by_component {
         if ctx.withheld.contains(component) {
             continue;
         }
-        let Some(top) = docs.iter().map(|(c, _, _)| c.target.priority).max() else {
+        let Some(top) = docs.iter().map(|(c, _)| c.target.priority).max() else {
             continue;
         };
-        let at_top: Vec<&Chosen<'_, '_>> = docs
+        let at_top: Vec<&(&Candidate<'_>, Wanted<'_>)> = docs
             .iter()
-            .filter(|(c, _, _)| c.target.priority == top)
+            .filter(|(c, _)| c.target.priority == top)
             .collect();
-        let artifacts: BTreeSet<[u8; 32]> = at_top.iter().map(|(_, a, _)| *a).collect();
-        let policies: BTreeSet<&Option<Vec<u8>>> = at_top.iter().map(|(_, _, p)| *p).collect();
-        let mut chosen = artifacts.iter();
-        match (chosen.next(), chosen.next(), policies.len()) {
-            (Some(artifact), None, 1) => {
+        let wanted: BTreeSet<Wanted<'_>> = at_top.iter().map(|(_, w)| *w).collect();
+        let mut deployments: Vec<[u8; 32]> = at_top.iter().map(|(c, _)| c.input.digest).collect();
+        deployments.sort_unstable();
+        let mut choice = wanted.iter();
+        match (choice.next(), choice.next()) {
+            (Some((Some(artifact), grants, activation)), None) => {
                 if ctx.facts.installed.get(component) != Some(artifact) {
-                    let mut deployments: Vec<[u8; 32]> =
-                        at_top.iter().map(|(c, _, _)| c.input.digest).collect();
-                    deployments.sort_unstable();
                     ctx.out.actions.push(Instruction::Install {
                         component: String::from(component),
                         artifact: *artifact,
                         deployments,
-                        activation: at_top.first().and_then(|(_, _, p)| (*p).clone()),
+                        activation: (*activation).clone(),
+                        grants: grants.iter().cloned().collect(),
                     });
                 }
             }
-            (Some(_), _, _) => ctx.out.conflicts.push(Conflict::new(
+            (Some((None, _, activation)), None) => {
+                if ctx.facts.installed.contains_key(component) {
+                    ctx.out.actions.push(Instruction::Remove {
+                        component: String::from(component),
+                        deployments,
+                        activation: (*activation).clone(),
+                    });
+                }
+            }
+            (Some(_), Some(_)) => ctx.out.conflicts.push(Conflict::new(
                 ConflictKind::DeploymentTie,
                 component,
                 Vec::new(),
                 top,
-                at_top.iter().map(|(c, _, _)| c.issuer),
-                at_top.iter().map(|(c, _, _)| c.input.digest),
-                artifacts.iter().copied(),
+                at_top.iter().map(|(c, _)| c.issuer),
+                at_top.iter().map(|(c, _)| c.input.digest),
+                // An absent deployment shows as the all-zero digest.
+                wanted.iter().map(|(a, _, _)| a.unwrap_or([0; 32])),
             )),
-            (None, _, _) => {}
+            (None, _) => {}
         }
     }
 }

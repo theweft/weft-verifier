@@ -81,6 +81,9 @@ pub struct Rights {
     pub max_priority: Priority,
     /// Component patterns: `*` (all), `prefix/*`, or an exact component name.
     pub components: BTreeSet<String>,
+    /// Patterns of the permission grants the key may put into deployments (opaque strings to
+    /// the verifier, weft-design docs/08), in the same syntax as `components`. Empty: none.
+    pub grantable: BTreeSet<String>,
     /// Required device labels: documents must select at least these labels with these values.
     pub labels: BTreeMap<String, String>,
     /// Valid from (seconds since the Unix epoch, inclusive).
@@ -98,6 +101,7 @@ impl Rights {
             min_priority: Priority::MIN,
             max_priority: Priority::MAX,
             components: [String::from("*")].into_iter().collect(),
+            grantable: [String::from("*")].into_iter().collect(),
             labels: BTreeMap::new(),
             not_before: 0,
             not_after: u64::MAX,
@@ -115,16 +119,9 @@ impl Rights {
             self.actions.intersection(&other.actions).copied().collect();
         let min_priority = self.min_priority.max(other.min_priority);
         let max_priority = self.max_priority.min(other.max_priority);
-        let mut components = BTreeSet::new();
-        for a in &self.components {
-            for b in &other.components {
-                if pattern_covers(a, b) {
-                    components.insert(b.clone());
-                } else if pattern_covers(b, a) {
-                    components.insert(a.clone());
-                }
-            }
-        }
+        let components = intersect_patterns(&self.components, &other.components);
+        // May end up empty: the key then grants nothing, but keeps its other rights.
+        let grantable = intersect_patterns(&self.grantable, &other.grantable);
         let mut labels = self.labels.clone();
         for (k, v) in &other.labels {
             match labels.get(k) {
@@ -149,10 +146,19 @@ impl Rights {
             min_priority,
             max_priority,
             components,
+            grantable,
             labels,
             not_before,
             not_after,
         })
+    }
+
+    /// Whether these rights may grant every one of `grants` (each covered by a grantable
+    /// pattern).
+    ///
+    /// @relation(VER-030, scope=function)
+    pub fn may_grant<'g>(&self, mut grants: impl Iterator<Item = &'g String>) -> bool {
+        grants.all(|g| self.grantable.iter().any(|p| pattern_covers(p, g)))
     }
 
     /// Whether these rights allow `action` at `priority` on `component` for a document
@@ -183,30 +189,54 @@ impl Rights {
     }
 }
 
-/// Whether `pattern` matches the component name `component`.
+/// The patterns both sets cover: for each pair, the narrower one if one covers the other.
+fn intersect_patterns(a: &BTreeSet<String>, b: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for x in a {
+        for y in b {
+            if pattern_covers(x, y) {
+                out.insert(y.clone());
+            } else if pattern_covers(y, x) {
+                out.insert(x.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Characters a pattern's prefix may end with before its `*`.
+const SEPARATORS: [char; 3] = ['/', ':', '.'];
+
+fn is_prefix(prefix: &str) -> bool {
+    prefix.ends_with(SEPARATORS)
+}
+
+/// Whether `pattern` matches the name `component` (a component or a grant). A pattern is `*`
+/// (everything), a prefix ending in `/`, `:` or `.` followed by `*` (everything below it), or an
+/// exact name.
 pub fn pattern_matches(pattern: &str, component: &str) -> bool {
     match pattern.strip_suffix('*') {
         Some("") => true,
-        Some(prefix) if prefix.ends_with('/') => component.starts_with(prefix),
+        Some(prefix) if is_prefix(prefix) => component.starts_with(prefix),
         _ => pattern == component,
     }
 }
 
-/// Whether every component matched by `inner` is also matched by `outer`.
+/// Whether every name matched by `inner` is also matched by `outer`.
 pub fn pattern_covers(outer: &str, inner: &str) -> bool {
     match (outer.strip_suffix('*'), inner.strip_suffix('*')) {
         (Some(""), _) => true,
-        (Some(o), Some(i)) if o.ends_with('/') => i.starts_with(o),
-        (Some(o), None) if o.ends_with('/') => inner.starts_with(o),
+        (Some(o), Some(i)) if is_prefix(o) => i.starts_with(o),
+        (Some(o), None) if is_prefix(o) => inner.starts_with(o),
         _ => outer == inner,
     }
 }
 
-/// Whether a component pattern is well-formed.
+/// Whether a pattern is well-formed.
 pub fn pattern_is_valid(pattern: &str) -> bool {
     !pattern.is_empty()
         && match pattern.strip_suffix('*') {
-            Some(prefix) => (prefix.is_empty() || prefix.ends_with('/')) && !prefix.contains('*'),
+            Some(prefix) => (prefix.is_empty() || is_prefix(prefix)) && !prefix.contains('*'),
             None => !pattern.contains('*'),
         }
 }

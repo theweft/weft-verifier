@@ -23,16 +23,17 @@ step(state, trust anchors, device facts, raw inputs) -> (new state, decisions)
 
 In classic terms this is weft's *reference monitor* / *policy decision point*.
 
-## What it does (0.0.3)
+## What it does (0.0.4)
 
 | Input | Effect |
 |---|---|
-| Delegation | Grants a key a subset of the issuer's rights. Effective rights are the **intersection** along the chain, so a delegation can never widen rights. |
+| Delegation | Grants a key a subset of the issuer's rights. Effective rights are the **intersection** along the chain, so a delegation can never widen rights. Rights include the **grantable patterns** for permission grants. |
 | Revocation | Trust anchors revoke keys. Permanent (stored in state). A document is reported as revoked only if its signature verifies with the revoked key; mere claims of a revoked key id are forged or unknown. |
 | Config fragment | Versioned, partial config at a numeric **priority** (higher wins; level names such as fleet/site live in the tenant's scope profile, not here). JSON Merge Patch semantics. **Equal priority, different issuers, incompatible change: neither applies**, a conflict is reported. Locks: only lock owners or holders of `locks.override` may change locked paths. |
-| Deployment | Which artifact (SHA-256) a component runs. Highest priority wins; different artifacts from different issuers at that priority are a conflict and nothing is installed. |
+| Deployment | Which artifact (SHA-256) a component runs, or that it is **absent** (removed). Highest priority wins; different artifacts (or absence, grants, activation policies) from different issuers at that priority are a conflict and nothing changes. Optional **permission grants** (opaque strings the signer's grantable patterns must cover) and a signed **activation policy** (when the artifact may take effect; checked for shape, passed through, evaluated by the executor). |
 
-Output: `Install` / `ApplyConfig` instructions, plus accepted, superseded, ignored and rejected
+Output: `Install` (with the deployment documents' digests, grants and activation policy) /
+`Remove` / `ApplyConfig` instructions, plus accepted, superseded, ignored and rejected
 documents (with reasons), conflicts (tie, locked, deployment tie, equivocation; each with a stable
 id, issuers, documents and value hashes), and components withheld because an accepted document is
 missing (fail safe).
